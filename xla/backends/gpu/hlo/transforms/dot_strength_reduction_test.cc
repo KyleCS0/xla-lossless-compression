@@ -22,10 +22,16 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
+#include <vector>
 
 #include "absl/log/check.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "xla/array2d.h"
+#include "xla/types.h"
+#include "xla/xla.pb.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -34,6 +40,7 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
 
@@ -1130,6 +1137,488 @@ ENTRY entry {
     ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
     EXPECT_EQ(changed, algorithm.empty()) << algorithm;
   }
+}
+
+
+// ---- Decode-chain dots (flag xla_gpu_experimental_strength_reduce_decode_dots).
+
+// A 12-bit packed bf16 weight [N, K] (K minor): lo = sign + 7 mantissa bits (u8),
+// hi = exponent - base (s4), code 7 = use the block's alternate exponent
+// (alt: u8 [N, K/64]). Decoded and used by a vector x matrix dot that is far
+// above the size threshold of IsMatrixMultiplicationTooSmallForRewriting.
+constexpr absl::string_view kDecodeDotHlo = R"(
+HloModule m
+
+ENTRY entry {
+  x = bf16[4096] parameter(0)
+  lo = u8[2560,4096] parameter(1)
+  hi = s4[2560,4096] parameter(2)
+  alt = u8[2560,64] parameter(3)
+  l16 = u16[2560,4096] convert(lo)
+  c80 = u16[] constant(128)
+  b80 = u16[2560,4096] broadcast(c80), dimensions={}
+  sg = u16[2560,4096] and(l16, b80)
+  c8 = u16[] constant(8)
+  b8 = u16[2560,4096] broadcast(c8), dimensions={}
+  sg8 = u16[2560,4096] shift-left(sg, b8)
+  h8 = s8[2560,4096] convert(hi)
+  cb = s8[] constant(118)
+  bb = s8[2560,4096] broadcast(cb), dimensions={}
+  he = s8[2560,4096] add(h8, bb)
+  e16 = u16[2560,4096] convert(he)
+  ab = u8[2560,64,64] broadcast(alt), dimensions={0,1}
+  a2 = u8[2560,4096] reshape(ab)
+  a16 = u16[2560,4096] convert(a2)
+  c7 = s8[] constant(7)
+  b7 = s8[2560,4096] broadcast(c7), dimensions={}
+  isesc = pred[2560,4096] compare(h8, b7), direction=EQ
+  ex = u16[2560,4096] select(isesc, a16, e16)
+  s7 = u16[] constant(7)
+  bs7 = u16[2560,4096] broadcast(s7), dimensions={}
+  ex7 = u16[2560,4096] shift-left(ex, bs7)
+  c7f = u16[] constant(127)
+  b7f = u16[2560,4096] broadcast(c7f), dimensions={}
+  mt = u16[2560,4096] and(l16, b7f)
+  o1 = u16[2560,4096] or(sg8, ex7)
+  bits = u16[2560,4096] or(o1, mt)
+  w = bf16[2560,4096] bitcast-convert(bits)
+  ROOT dot = f32[2560] dot(x, w), lhs_contracting_dims={0}, rhs_contracting_dims={1}
+})";
+
+std::unique_ptr<VerifiedHloModule> WithDecodeFlag(
+    std::unique_ptr<VerifiedHloModule> module, bool on) {
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_strength_reduce_decode_dots(on);
+  return module;
+}
+
+TEST_F(DotStrengthReductionTest, DecodeChainDotIsRewrittenWithFlag) {
+  ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(kDecodeDotHlo));
+  auto module = WithDecodeFlag(std::move(parsed), true);
+  DotStrengthReduction pass{
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere())};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_TRUE(changed);
+  CHECK_OK(module->Verify());
+  // The dot became multiply + reduce; the products are in the dot's result
+  // type (f32), so no bf16 rounding of products.
+  ASSERT_OK_AND_ASSIGN(bool filecheck_result, RunFileCheck(module->ToString(), R"(
+// CHECK-NOT: dot(
+// CHECK: f32[2560,4096]{{.*}} multiply(
+// CHECK: f32[2560]{{.*}} reduce(
+)"));
+  EXPECT_TRUE(filecheck_result);
+}
+
+TEST_F(DotStrengthReductionTest, DecodeChainDotIsNotRewrittenWithoutFlag) {
+  ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(kDecodeDotHlo));
+  auto module = WithDecodeFlag(std::move(parsed), false);
+  DotStrengthReduction pass{
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere())};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(DotStrengthReductionTest, PlainWeightDotIsNotRewrittenWithFlag) {
+  // Same shapes, weights are a plain bf16 parameter: nothing to fuse, keep the
+  // GEMM path (cuBLAS / Triton) as today.
+  ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(R"(
+HloModule m
+ENTRY entry {
+  x = bf16[4096] parameter(0)
+  w = bf16[2560,4096] parameter(1)
+  ROOT dot = f32[2560] dot(x, w), lhs_contracting_dims={0}, rhs_contracting_dims={1}
+})"));
+  auto module = WithDecodeFlag(std::move(parsed), true);
+  DotStrengthReduction pass{
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere())};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(DotStrengthReductionTest, ByteIncreasingChainIsNotRewrittenWithFlag) {
+  // An elementwise chain that reads MORE bytes than it produces (sum of two
+  // bf16 weights) is not a decode: rewriting would not save traffic.
+  ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(R"(
+HloModule m
+ENTRY entry {
+  x = bf16[4096] parameter(0)
+  w0 = bf16[2560,4096] parameter(1)
+  w1 = bf16[2560,4096] parameter(2)
+  w = bf16[2560,4096] add(w0, w1)
+  ROOT dot = f32[2560] dot(x, w), lhs_contracting_dims={0}, rhs_contracting_dims={1}
+})"));
+  auto module = WithDecodeFlag(std::move(parsed), true);
+  DotStrengthReduction pass{
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere())};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(DotStrengthReductionTest, DecodeChainMatrixMatrixDotIsNotRewritten) {
+  // 16 tokens (prefill-like): both operands are matrices; GEMMs stay GEMMs.
+  ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(R"(
+HloModule m
+ENTRY entry {
+  x = bf16[16,4096] parameter(0)
+  lo = u8[2560,4096] parameter(1)
+  hi = s8[2560,4096] parameter(2)
+  l16 = u16[2560,4096] convert(lo)
+  h16 = u16[2560,4096] convert(hi)
+  c8 = u16[] constant(8)
+  b8 = u16[2560,4096] broadcast(c8), dimensions={}
+  hs = u16[2560,4096] shift-left(h16, b8)
+  bits = u16[2560,4096] or(hs, l16)
+  w = bf16[2560,4096] bitcast-convert(bits)
+  ROOT dot = f32[16,2560] dot(x, w), lhs_contracting_dims={1}, rhs_contracting_dims={1}
+})"));
+  auto module = WithDecodeFlag(std::move(parsed), true);
+  DotStrengthReduction pass{
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere())};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(DotStrengthReductionTest, DecodeChainDotRewriteKeepsValues) {
+  // hi is s4 (the 12-bit format: u8 + s4 per weight), so the chain is byte-reducing.
+  // Evaluate before and after the rewrite on the same small-integer inputs
+  // (all products and partial sums exact in f32): results must be identical.
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+ENTRY entry {
+  x = bf16[8192] parameter(0)
+  lo = u8[1280,8192] parameter(1)
+  hi4 = s4[1280,8192] parameter(2)
+  hi = s8[1280,8192] convert(hi4)
+  l16 = u16[1280,8192] convert(lo)
+  c80 = u16[] constant(128)
+  b80 = u16[1280,8192] broadcast(c80), dimensions={}
+  sg = u16[1280,8192] and(l16, b80)
+  c8 = u16[] constant(8)
+  b8 = u16[1280,8192] broadcast(c8), dimensions={}
+  sg8 = u16[1280,8192] shift-left(sg, b8)
+  cb = s8[] constant(127)
+  bb = s8[1280,8192] broadcast(cb), dimensions={}
+  he = s8[1280,8192] add(hi, bb)
+  e16 = u16[1280,8192] convert(he)
+  s7 = u16[] constant(7)
+  bs7 = u16[1280,8192] broadcast(s7), dimensions={}
+  ex7 = u16[1280,8192] shift-left(e16, bs7)
+  bits = u16[1280,8192] or(sg8, ex7)
+  w = bf16[1280,8192] bitcast-convert(bits)
+  ROOT dot = f32[1280] dot(x, w), lhs_contracting_dims={0}, rhs_contracting_dims={1}
+})";
+  ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(kHlo));
+  auto module = WithDecodeFlag(std::move(parsed), true);
+  // weights = +-2^hi with hi in [-2, 2] (mantissa 0), x in {-2..2}: exact.
+  std::vector<bfloat16> xv(8192);
+  for (int k = 0; k < 8192; ++k) xv[k] = static_cast<bfloat16>((k % 5) - 2);
+  Literal x = LiteralUtil::CreateR1<bfloat16>(xv);
+  Array2D<uint8_t> loa(1280, 8192);
+  Array2D<int8_t> hia(1280, 8192);
+  for (int n = 0; n < 1280; ++n) {
+    for (int k = 0; k < 8192; ++k) {
+      loa(n, k) = ((n * 7 + k * 13) % 3 == 0) ? 0x80 : 0;
+      hia(n, k) = static_cast<int8_t>(((n + 3 * k) % 5) - 2);
+    }
+  }
+  Literal lo = LiteralUtil::CreateR2FromArray2D(loa);
+  ASSERT_OK_AND_ASSIGN(Literal hi,
+                       LiteralUtil::CreateR2FromArray2D(hia).Convert(S4));
+  ASSERT_OK_AND_ASSIGN(Literal expected,
+                       HloEvaluator().Evaluate(*module, {&x, &lo, &hi}));
+  DotStrengthReduction pass{
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere())};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  ASSERT_TRUE(changed);
+  ASSERT_OK_AND_ASSIGN(Literal actual,
+                       HloEvaluator().Evaluate(*module, {&x, &lo, &hi}));
+  EXPECT_EQ(expected, actual);
+}
+
+
+constexpr absl::string_view kSmallRowsDecodeDotHlo = R"(
+HloModule m
+ENTRY entry {
+  x = bf16[3,512] parameter(0)
+  lo = u8[256,512] parameter(1)
+  hi4 = s4[256,512] parameter(2)
+  hi = s8[256,512] convert(hi4)
+  l16 = u16[256,512] convert(lo)
+  c80 = u16[] constant(128)
+  b80 = u16[256,512] broadcast(c80), dimensions={}
+  sg = u16[256,512] and(l16, b80)
+  c8 = u16[] constant(8)
+  b8 = u16[256,512] broadcast(c8), dimensions={}
+  sg8 = u16[256,512] shift-left(sg, b8)
+  cb = s8[] constant(127)
+  bb = s8[256,512] broadcast(cb), dimensions={}
+  he = s8[256,512] add(hi, bb)
+  e16 = u16[256,512] convert(he)
+  s7 = u16[] constant(7)
+  bs7 = u16[256,512] broadcast(s7), dimensions={}
+  ex7 = u16[256,512] shift-left(e16, bs7)
+  bits = u16[256,512] or(sg8, ex7)
+  w = bf16[256,512] bitcast-convert(bits)
+  ROOT dot = f32[3,256] dot(x, w), lhs_contracting_dims={1}, rhs_contracting_dims={1}
+})";
+
+TEST_F(DotStrengthReductionTest, SmallRowsDecodeDotBecomesOneReductionWithFlag) {
+  // 3 activation rows: one reduction with 3 outputs (the matrix is decoded
+  // once), then the rows are put back together.
+  ASSERT_OK_AND_ASSIGN(auto parsed,
+                       ParseAndReturnVerifiedModule(kSmallRowsDecodeDotHlo));
+  auto module = WithDecodeFlag(std::move(parsed), true);
+  DotStrengthReduction pass{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_TRUE(changed);
+  CHECK_OK(module->Verify());
+  int reductions = 0, dots = 0;
+  for (const HloInstruction* i : module->entry_computation()->instructions()) {
+    dots += i->opcode() == HloOpcode::kDot;
+    if (i->opcode() != HloOpcode::kReduce) continue;
+    ++reductions;
+    EXPECT_EQ(i->shape().tuple_shapes().size(), 3);
+  }
+  EXPECT_EQ(reductions, 1);
+  EXPECT_EQ(dots, 0);
+}
+
+TEST_F(DotStrengthReductionTest, SmallRowsDecodeDotIsNotSplitWithoutFlag) {
+  ASSERT_OK_AND_ASSIGN(auto parsed,
+                       ParseAndReturnVerifiedModule(kSmallRowsDecodeDotHlo));
+  auto module = WithDecodeFlag(std::move(parsed), false);
+  DotStrengthReduction pass{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(DotStrengthReductionTest, OuterProductWithADecodeIsNotSplit) {
+  ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(R"(
+HloModule m
+ENTRY entry {
+  x = f32[2] parameter(0)
+  q = s8[4096] parameter(1)
+  scale = f32[] parameter(2)
+  qf = f32[4096] convert(q)
+  sb = f32[4096] broadcast(scale), dimensions={}
+  w = f32[4096] add(qf, sb)
+  ROOT dot = f32[2,4096] dot(x, w)
+})"));
+  auto module = WithDecodeFlag(std::move(parsed), true);
+  DotStrengthReduction pass{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+  EXPECT_OK(RunHloPass(&pass, module.get()).status());
+}
+
+TEST_F(DotStrengthReductionTest, SmallRowsDecodeDotSplitKeepsValues) {
+  ASSERT_OK_AND_ASSIGN(auto parsed,
+                       ParseAndReturnVerifiedModule(kSmallRowsDecodeDotHlo));
+  auto module = WithDecodeFlag(std::move(parsed), true);
+  // weights = +-2^hi with hi in [-2, 2], x in {-2..2}: all exact in f32.
+  Array2D<bfloat16> xa(3, 512);
+  for (int t = 0; t < 3; ++t) {
+    for (int k = 0; k < 512; ++k) {
+      xa(t, k) = static_cast<bfloat16>(((k + 2 * t) % 5) - 2);
+    }
+  }
+  Literal x = LiteralUtil::CreateR2FromArray2D(xa);
+  Array2D<uint8_t> loa(256, 512);
+  Array2D<int8_t> hia(256, 512);
+  for (int n = 0; n < 256; ++n) {
+    for (int k = 0; k < 512; ++k) {
+      loa(n, k) = ((n * 7 + k * 13) % 3 == 0) ? 0x80 : 0;
+      hia(n, k) = static_cast<int8_t>(((n + 3 * k) % 5) - 2);
+    }
+  }
+  Literal lo = LiteralUtil::CreateR2FromArray2D(loa);
+  ASSERT_OK_AND_ASSIGN(Literal hi,
+                       LiteralUtil::CreateR2FromArray2D(hia).Convert(S4));
+  ASSERT_OK_AND_ASSIGN(Literal expected,
+                       HloEvaluator().Evaluate(*module, {&x, &lo, &hi}));
+  DotStrengthReduction pass{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  ASSERT_TRUE(changed);
+  ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&pass, module.get()));
+  ASSERT_OK_AND_ASSIGN(Literal actual,
+                       HloEvaluator().Evaluate(*module, {&x, &lo, &hi}));
+  EXPECT_EQ(expected, actual);
+}
+
+TEST_F(DotStrengthReductionTest, DecodeChainDotInWhileBodyIsRewritten) {
+  // Autoregressive decode runs the step in a while loop; the packed weights
+  // are loop-carried tuple elements, not entry parameters.
+  ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(R"(
+HloModule m
+body {
+  t = (bf16[4096], u8[2560,4096], s4[2560,4096]) parameter(0)
+  x = bf16[4096] get-tuple-element(t), index=0
+  lo = u8[2560,4096] get-tuple-element(t), index=1
+  hi = s4[2560,4096] get-tuple-element(t), index=2
+  l16 = u16[2560,4096] convert(lo)
+  h16 = u16[2560,4096] convert(hi)
+  c8 = u16[] constant(8)
+  b8 = u16[2560,4096] broadcast(c8), dimensions={}
+  hs = u16[2560,4096] shift-left(h16, b8)
+  bits = u16[2560,4096] or(hs, l16)
+  w = bf16[2560,4096] bitcast-convert(bits)
+  y = f32[2560] dot(x, w), lhs_contracting_dims={0}, rhs_contracting_dims={1}
+  y16 = bf16[2560] convert(y)
+  s = bf16[1536] slice(y16), slice={[0:1536]}
+  xn = bf16[4608] concatenate(s, s, s), dimensions={0}
+  x2 = bf16[4096] slice(xn), slice={[0:4096]}
+  ROOT r = (bf16[4096], u8[2560,4096], s4[2560,4096]) tuple(x2, lo, hi)
+}
+cond {
+  t = (bf16[4096], u8[2560,4096], s4[2560,4096]) parameter(0)
+  ROOT p = pred[] constant(false)
+}
+ENTRY entry {
+  x = bf16[4096] parameter(0)
+  lo = u8[2560,4096] parameter(1)
+  hi = s4[2560,4096] parameter(2)
+  t = (bf16[4096], u8[2560,4096], s4[2560,4096]) tuple(x, lo, hi)
+  ROOT w = (bf16[4096], u8[2560,4096], s4[2560,4096]) while(t), condition=cond, body=body
+})"));
+  auto module = WithDecodeFlag(std::move(parsed), true);
+  DotStrengthReduction pass{
+      se::GpuComputeCapability(se::CudaComputeCapability::Ampere())};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_TRUE(changed);
+  ASSERT_OK_AND_ASSIGN(bool filecheck_result, RunFileCheck(module->ToString(), R"(
+// CHECK: body
+// CHECK-NOT: dot(
+// CHECK: reduce(
+)"));
+  EXPECT_TRUE(filecheck_result);
+}
+
+// ---- Cost model: fuse the decode only when it is estimated to be faster.
+// Weights: int4 in groups of 32 with a bf16
+// scale per group, dequantized and then used by an ordinary dot.
+// One row is a rank-1 vector: in the compiler, size-1 dimensions are removed by
+// the simplifiers that run to a fixed point together with this pass.
+std::string QuantizedDotHlo(int64_t rows, int64_t n, int64_t k) {
+  const bool one = rows == 1;
+  return absl::Substitute(R"(
+HloModule m
+ENTRY entry {
+  x = bf16[$0$2] parameter(0)
+  q = s4[$1,$3,32] parameter(1)
+  s = bf16[$1,$3] parameter(2)
+  qf = bf16[$1,$3,32] convert(q)
+  sb = bf16[$1,$3,32] broadcast(s), dimensions={0,1}
+  wg = bf16[$1,$3,32] multiply(qf, sb)
+  w = bf16[$1,$2] reshape(wg)
+  ROOT dot = f32[$0$1] dot(x, w), lhs_contracting_dims={$4}, rhs_contracting_dims={1}
+})",
+                          one ? "" : absl::StrCat(rows, ","), n, k, k / 32,
+                          one ? 0 : 1);
+}
+
+TEST_F(DotStrengthReductionTest, CostModelFusesQuantizedDecodeForFewRows) {
+  for (int64_t rows : {1, 2, 4}) {
+    ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(
+                                          QuantizedDotHlo(rows, 20480, 2560)));
+    auto module = WithDecodeFlag(std::move(parsed), true);
+    DotStrengthReduction pass{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+    ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+    EXPECT_TRUE(changed) << rows;
+    EXPECT_OK(module->Verify());
+  }
+}
+
+TEST_F(DotStrengthReductionTest, CostModelKeepsGemmForManyRows) {
+  for (int64_t rows : {16, 32, 256}) {
+    ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(
+                                          QuantizedDotHlo(rows, 20480, 2560)));
+    auto module = WithDecodeFlag(std::move(parsed), true);
+    DotStrengthReduction pass{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+    ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+    EXPECT_FALSE(changed) << rows;
+  }
+}
+
+TEST_F(DotStrengthReductionTest, CostModelDependsOnTheDevice) {
+  // 8 rows, 52M weights: worth fusing on the A6000. With 100x the memory
+  // bandwidth, writing the decoded matrix out is cheap and the GEMM stays.
+  for (bool fast_memory : {false, true}) {
+    ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(
+                                          QuantizedDotHlo(8, 20480, 2560)));
+    auto module = WithDecodeFlag(std::move(parsed), true);
+    se::DeviceDescription device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
+    if (fast_memory) {
+      device.set_memory_bandwidth(100 * device.memory_bandwidth());
+    }
+    DotStrengthReduction pass{device};
+    ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+    EXPECT_EQ(changed, !fast_memory);
+  }
+}
+
+TEST_F(DotStrengthReductionTest, CostModelKeepsActivationsInL1) {
+  // Same number of weights. 4 rows of 2560 bf16 values are 20 KB and fit in
+  // the A6000's L1; 4 rows of 20480 are 160 KB and do not.
+  for (auto [n, k, fuses] : {std::tuple<int64_t, int64_t, bool>{20480, 2560, true},
+                             {2560, 20480, false}}) {
+    ASSERT_OK_AND_ASSIGN(
+        auto parsed, ParseAndReturnVerifiedModule(QuantizedDotHlo(4, n, k)));
+    auto module = WithDecodeFlag(std::move(parsed), true);
+    DotStrengthReduction pass{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+    ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+    EXPECT_EQ(changed, fuses) << k;
+  }
+}
+
+TEST_F(DotStrengthReductionTest, CostModelLeavesPlainUpcastAlone) {
+  // bf16 -> f32 is "byte reducing" but not a decode a GEMM cannot fuse.
+  ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(R"(
+HloModule m
+ENTRY entry {
+  x = f32[2560] parameter(0)
+  w = bf16[20480,2560] parameter(1)
+  wf = f32[20480,2560] convert(w)
+  ROOT dot = f32[20480] dot(x, wf), lhs_contracting_dims={0}, rhs_contracting_dims={1}
+})"));
+  auto module = WithDecodeFlag(std::move(parsed), true);
+  DotStrengthReduction pass{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(DotStrengthReductionTest, CostModelIsOffWithoutFlag) {
+  ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(
+                                        QuantizedDotHlo(1, 20480, 2560)));
+  auto module = WithDecodeFlag(std::move(parsed), false);
+  DotStrengthReduction pass{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_FALSE(changed);
+}
+
+// A BF16-result dot must not round every product to BF16 (the GEMM it replaces
+// rounds once).
+TEST_F(DotStrengthReductionTest, DecodeDotWithBf16ResultMultipliesInF32) {
+  ASSERT_OK_AND_ASSIGN(auto parsed, ParseAndReturnVerifiedModule(R"(
+HloModule m
+ENTRY entry {
+  x = bf16[2560] parameter(0)
+  q = s8[20480,2560] parameter(1)
+  s = bf16[20480] parameter(2)
+  qf = bf16[20480,2560] convert(q)
+  sb = bf16[20480,2560] broadcast(s), dimensions={0}
+  w = bf16[20480,2560] multiply(qf, sb)
+  ROOT dot = bf16[20480] dot(x, w), lhs_contracting_dims={0}, rhs_contracting_dims={1}
+})"));
+  auto module = WithDecodeFlag(std::move(parsed), true);
+  DotStrengthReduction pass{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_TRUE(changed);
+  ASSERT_OK_AND_ASSIGN(bool matched, RunFileCheck(module->ToString(), R"(
+    CHECK: f32[20480,2560]{{.*}} multiply(
+    CHECK: f32[20480]{{.*}} reduce(
+    CHECK: ROOT {{.*}} bf16[20480]{{.*}} convert(
+  )"));
+  EXPECT_TRUE(matched);
 }
 
 }  // namespace

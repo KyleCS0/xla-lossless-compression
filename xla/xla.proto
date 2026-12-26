@@ -2168,7 +2168,14 @@ message DebugOptions {
   // buffers.
   optional bool xla_gpu_experimental_explicit_launch_ordering = 595;
 
-  // Next id: 597
+  // Let GPU DotStrengthReduction rewrite a vector x matrix dot into a
+  // multiply + reduce when the matrix operand is an elementwise decode chain
+  // that reads fewer bytes than it produces (e.g. unpacking packed integer
+  // weights), regardless of size, so the decode fuses into the reduction
+  // instead of being written out before a GEMM. Default false.
+  optional bool xla_gpu_experimental_strength_reduce_decode_dots = 600;
+
+  // Next id: 601
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

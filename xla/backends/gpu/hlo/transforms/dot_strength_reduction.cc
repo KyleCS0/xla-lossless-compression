@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/dot_strength_reduction.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -24,18 +25,27 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
+#include "absl/log/log.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "tsl/platform/tensor_float_32_utils.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/hlo/transforms/decode_cost.h"
+#include "xla/backends/gpu/hlo/transforms/decode_dots.h"
 #include "xla/backends/gpu/hlo/transforms/one_hot_gather_utils.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/primitive_util.h"
+#include "xla/shape_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/service/gpu/matmul_utils.h"
@@ -628,6 +638,265 @@ bool StrengthReduceAlgorithmSupports(PrecisionConfig::Algorithm algorithm) {
 
 }  // namespace
 
+// Logical size in bytes from the element bit width, so that sub-byte types
+// (s4, u4, f4) count as packed whether or not the layout already carries
+// element_size_in_bits (it does not before layout assignment).
+static int64_t PackedByteSize(const Shape& shape) {
+  return (ShapeUtil::ElementsIn(shape) *
+              primitive_util::BitWidth(shape.element_type()) + 7) / 8;
+}
+
+// What it takes to produce a decoded matrix from its packed leaves.
+struct DecodeChain {
+  int64_t leaf_bytes = 0;     // read from memory
+  int64_t decoded_bytes = 0;  // of the matrix the dot consumes
+  double cycles = 0;          // arithmetic to decode the whole matrix once
+  bool only_converts = true;  // a GEMM emitter can fuse this by itself
+};
+
+
+static double OpCycles(const HloInstruction* i) {
+  bool add_mul = i->opcode() == HloOpcode::kAdd ||
+                 i->opcode() == HloOpcode::kSubtract ||
+                 i->opcode() == HloOpcode::kMultiply;
+  return add_mul && primitive_util::IsFloatingPointType(
+                        i->shape().element_type())
+             ? kFloatAddMulCycles
+             : kDefaultOpCycles;
+}
+
+// Returns the decode if `hlo` is an elementwise graph (at most 64 nodes;
+// reshapes, bitcasts and broadcasts allowed) over parameters and constants
+// whose leaves hold fewer bytes than `hlo` itself.
+static std::optional<DecodeChain> MatchDecodeChain(const HloInstruction* hlo) {
+  std::vector<const HloInstruction*> stack = {hlo};
+  absl::flat_hash_set<const HloInstruction*> seen;
+  DecodeChain chain;
+  while (!stack.empty()) {
+    const HloInstruction* i = stack.back();
+    stack.pop_back();
+    if (!seen.insert(i).second) continue;
+    if (seen.size() > 64) return std::nullopt;
+    // Leaves read the packed data from memory: entry parameters, and
+    // get-tuple-element (inside a while body, e.g. a decode loop, the weights
+    // arrive as elements of the loop-carried tuple). The result of a custom call
+    // is in memory too, e.g. one plane of a compressed array.
+    if (i->opcode() == HloOpcode::kParameter ||
+        i->opcode() == HloOpcode::kCustomCall ||
+        i->opcode() == HloOpcode::kGetTupleElement) {
+      if (!i->shape().IsArray()) return std::nullopt;
+      chain.leaf_bytes += PackedByteSize(i->shape());
+      continue;
+    }
+    if (i->opcode() == HloOpcode::kConstant ||
+        i->opcode() == HloOpcode::kIota) {
+      continue;
+    }
+    if (i->opcode() == HloOpcode::kBroadcast) {
+      // A broadcast reads only its operand (e.g. a per-row scale that the
+      // simplifier folded into the weights): count those bytes, stop there.
+      if (!ShapeUtil::IsEffectiveScalar(i->operand(0)->shape())) {
+        chain.leaf_bytes += PackedByteSize(i->operand(0)->shape());
+      }
+      continue;
+    }
+    // Reshapes and bitcasts move no data in a fused kernel (e.g. a per-block
+    // side table broadcast along a split axis and reshaped back).
+    if (i->opcode() == HloOpcode::kReshape ||
+        i->opcode() == HloOpcode::kBitcast) {
+      stack.push_back(i->operand(0));
+      continue;
+    }
+    if (!i->IsElementwise() || i->operand_count() == 0) return std::nullopt;
+    chain.cycles += OpCycles(i) * ShapeUtil::ElementsIn(i->shape());
+    chain.only_converts &= i->opcode() == HloOpcode::kConvert;
+    for (const HloInstruction* op : i->operands()) stack.push_back(op);
+  }
+  chain.decoded_bytes = PackedByteSize(hlo->shape());
+  if (hlo->opcode() == HloOpcode::kParameter ||
+      hlo->opcode() == HloOpcode::kCustomCall ||
+      hlo->opcode() == HloOpcode::kGetTupleElement || chain.leaf_bytes == 0 ||
+      chain.leaf_bytes >= chain.decoded_bytes) {
+    return std::nullopt;
+  }
+  return chain;
+}
+
+// Bytes of the activations as the fused kernel reads them: a type conversion is
+// fused into the kernel, so the type before it counts.
+static int64_t ActivationBytes(const HloInstruction* activation) {
+  while (activation->opcode() == HloOpcode::kConvert) {
+    activation = activation->operand(0);
+  }
+  return PackedByteSize(activation->shape());
+}
+
+static bool FusingDecodeIsFaster(const DecodeChain& chain, int64_t elements,
+                                 int64_t rows, int64_t activation_bytes,
+                                 const se::DeviceDescription& device) {
+  DecodedProduct product;
+  product.rows = rows;
+  product.elements = elements;
+  product.packed_bytes = chain.leaf_bytes;
+  product.decoded_bytes = chain.decoded_bytes;
+  product.activation_bytes = activation_bytes;
+  product.decode_cycles = chain.cycles;
+  product.only_converts = chain.only_converts;
+  return DecodeInsideProductIsFaster(product, device);
+}
+
+// Returns the activation side (0 or 1) of a dot with a few activation rows if
+// decoding inside the product is estimated to be faster. The dot then becomes
+// one reduction with an output per row, which decodes the matrix once.
+static std::optional<int> SmallRowsDecodeSide(
+    const HloDotInstruction* dot,
+    const std::optional<se::DeviceDescription>& device) {
+  // Without a device there is no estimate: only the one-row rule applies.
+  if (!device.has_value()) return std::nullopt;
+  if (dot->GetModule() == nullptr || !DecodeDotsEnabled(*dot->GetModule())) {
+    return std::nullopt;
+  }
+  const DotDimensionNumbers& dn = dot->dot_dimension_numbers();
+  if (dn.lhs_batch_dimensions_size() != 0 ||
+      dn.lhs_contracting_dimensions_size() == 0 || !dot->shape().is_static()) {
+    return std::nullopt;
+  }
+  for (int side = 0; side < 2; ++side) {
+    const HloInstruction* act = dot->operand(side);
+    const HloInstruction* other = dot->operand(1 - side);
+    absl::Span<const int64_t> contracting =
+        side == 0 ? dn.lhs_contracting_dimensions()
+                  : dn.rhs_contracting_dimensions();
+    int non_contracting = 0;
+    int64_t rows = 1;
+    for (int64_t d = 0; d < act->shape().dimensions().size(); ++d) {
+      // Size-1 dims (e.g. [batch, 1 token, features]) do not count.
+      if (!absl::c_linear_search(contracting, d) &&
+          act->shape().dimensions(d) > 1) {
+        ++non_contracting;
+        rows *= act->shape().dimensions(d);
+      }
+    }
+    // The estimate stops favouring fusion well before this limit; it only
+    // bounds the code size.
+    constexpr int64_t kMaxRows = 32;
+    if (non_contracting != 1 || rows < 2 || rows > kMaxRows) continue;
+    std::optional<DecodeChain> chain = MatchDecodeChain(other);
+    if (chain.has_value() &&
+        FusingDecodeIsFaster(*chain, ShapeUtil::ElementsIn(other->shape()),
+                             rows, ActivationBytes(act), *device)) {
+      return side;
+    }
+  }
+  return std::nullopt;
+}
+
+// `expand` rewrites one vector x matrix dot into multiply + reduce. The M row
+// reductions are then emitted as ONE reduction with M outputs, so that the
+// matrix is read and decoded once by construction. (Leaving M reductions to be
+// merged later is not reliable: on large matrices PriorityFusion fuses one of
+// them into the concatenate and the matrix is decoded twice.)
+static absl::StatusOr<HloInstruction*> SplitSmallRowsDecodeDot(
+    HloDotInstruction* dot, int side,
+    absl::FunctionRef<absl::StatusOr<HloInstruction*>(HloInstruction*)>
+        expand) {
+  HloComputation* comp = dot->parent();
+  const DotDimensionNumbers& dn = dot->dot_dimension_numbers();
+  HloInstruction* act = dot->mutable_operand(side);
+  absl::Span<const int64_t> contracting = side == 0
+                                              ? dn.lhs_contracting_dimensions()
+                                              : dn.rhs_contracting_dimensions();
+  // The one non-contracting dim with more than one element, and its position
+  // among the activation's non-contracting dims (= its output dim offset).
+  int64_t d = -1, pos = 0, seen = 0;
+  for (int64_t i = 0; i < act->shape().dimensions().size(); ++i) {
+    if (absl::c_linear_search(contracting, i)) continue;
+    if (act->shape().dimensions(i) > 1) {
+      d = i;
+      pos = seen;
+    }
+    ++seen;
+  }
+  CHECK_GE(d, 0);
+  const int64_t rows = act->shape().dimensions(d);
+  // Output dims: [lhs non-contracting..., rhs non-contracting...].
+  int64_t out_dim = pos;
+  if (side == 1) {
+    out_dim += dot->operand(0)->shape().dimensions().size() -
+               dn.lhs_contracting_dimensions_size();
+  }
+  DotDimensionNumbers new_dn = dn;
+  auto* c = side == 0 ? new_dn.mutable_lhs_contracting_dimensions()
+                      : new_dn.mutable_rhs_contracting_dimensions();
+  for (int i = 0; i < c->size(); ++i) {
+    if (c->Get(i) > d) c->Set(i, c->Get(i) - 1);
+  }
+  Shape row_out = ShapeUtil::DeleteDimension(out_dim, dot->shape());
+  Shape row_out1 = dot->shape();
+  row_out1.set_dimensions(out_dim, 1);
+  std::vector<HloInstruction*> parts, reductions;
+  for (int64_t m = 0; m < rows; ++m) {
+    std::vector<int64_t> start(act->shape().dimensions().size(), 0);
+    std::vector<int64_t> limit(act->shape().dimensions().begin(),
+                               act->shape().dimensions().end());
+    std::vector<int64_t> strides(start.size(), 1);
+    start[d] = m;
+    limit[d] = m + 1;
+    Shape slice_shape = act->shape();
+    slice_shape.set_dimensions(d, 1);
+    HloInstruction* slice = comp->AddInstruction(
+        HloInstruction::CreateSlice(slice_shape, act, start, limit, strides));
+    HloInstruction* row = comp->AddInstruction(HloInstruction::CreateReshape(
+        ShapeUtil::DeleteDimension(d, act->shape()), slice));
+    HloInstruction* lhs = side == 0 ? row : dot->mutable_operand(0);
+    HloInstruction* rhs = side == 1 ? row : dot->mutable_operand(1);
+    HloInstruction* row_dot = comp->AddInstruction(HloInstruction::CreateDot(
+        row_out, lhs, rhs, new_dn, dot->precision_config()));
+    row_dot->set_metadata(dot->metadata());
+    ABSL_ASSIGN_OR_RETURN(HloInstruction * flow, expand(row_dot));
+    HloInstruction* reduce = flow;
+    while (reduce->opcode() == HloOpcode::kConvert) {
+      reduce = reduce->mutable_operand(0);
+    }
+    TF_RET_CHECK(reduce->opcode() == HloOpcode::kReduce);
+    reductions.push_back(reduce);
+    parts.push_back(
+        comp->AddInstruction(HloInstruction::CreateReshape(row_out1, flow)));
+    ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(row_dot));
+  }
+
+  // add_rows(a_0..a_M-1, b_0..b_M-1) = (a_0 + b_0, ..., a_M-1 + b_M-1)
+  const PrimitiveType type = reductions[0]->shape().element_type();
+  HloComputation::Builder builder("add_rows");
+  std::vector<HloInstruction*> params, sums, inputs, inits;
+  std::vector<Shape> shapes;
+  for (int64_t i = 0; i < 2 * rows; ++i) {
+    params.push_back(builder.AddInstruction(HloInstruction::CreateParameter(
+        i, ShapeUtil::MakeShape(type, {}), absl::StrCat("p", i))));
+  }
+  for (int64_t m = 0; m < rows; ++m) {
+    sums.push_back(builder.AddInstruction(HloInstruction::CreateBinary(
+        ShapeUtil::MakeShape(type, {}), HloOpcode::kAdd, params[m],
+        params[rows + m])));
+    inputs.push_back(reductions[m]->mutable_operand(0));
+    inits.push_back(reductions[m]->mutable_operand(1));
+    shapes.push_back(reductions[m]->shape());
+  }
+  builder.AddInstruction(HloInstruction::CreateTuple(sums));
+  HloComputation* add_rows =
+      comp->parent()->AddEmbeddedComputation(builder.Build());
+  HloInstruction* all_rows = comp->AddInstruction(HloInstruction::CreateReduce(
+      ShapeUtil::MakeTupleShape(shapes), inputs, inits,
+      reductions[0]->dimensions(), add_rows));
+  all_rows->set_metadata(dot->metadata());
+  for (int64_t m = 0; m < rows; ++m) {
+    ABSL_RETURN_IF_ERROR(comp->ReplaceWithNewInstruction(
+        reductions[m], HloInstruction::CreateGetTupleElement(all_rows, m)));
+  }
+  return comp->AddInstruction(
+      HloInstruction::CreateConcatenate(dot->shape(), parts, out_dim));
+}
+
 absl::StatusOr<HloInstruction*> DotStrengthReduction::ExpandInstruction(
     HloInstruction* instruction) {
   HloDotInstruction* dot = Cast<HloDotInstruction>(instruction);
@@ -637,16 +906,31 @@ absl::StatusOr<HloInstruction*> DotStrengthReduction::ExpandInstruction(
       return ExpandOneHotDot(dot, *match);
     }
   }
+  if (std::optional<int> side = SmallRowsDecodeSide(dot, device_)) {
+    return SplitSmallRowsDecodeDot(
+        dot, *side, [&](HloInstruction* row) { return ExpandInstruction(row); });
+  }
   const OpMetadata* metadata = &dot->metadata();
   ABSL_ASSIGN_OR_RETURN(auto dot_dims, DotOperandDims::FromDot(dot));
 
   std::array<HloInstruction*, 2> operands = {dot->mutable_operand(0),
                                              dot->mutable_operand(1)};
+  // Operands are converted to the dot result type. For a dot over a decode that
+  // would otherwise have gone to a GEMM, multiply in F32 even if the result is
+  // BF16 or F16: the GEMM rounds once, at the end, and rounding every product
+  // here would make the result less accurate than it was.
+  PrimitiveType multiply_type = dot->shape().element_type();
+  if ((multiply_type == BF16 || multiply_type == F16) &&
+      dot->precision_config().algorithm() == PrecisionConfig::ALG_UNSET &&
+      dot->GetModule() != nullptr && DecodeDotsEnabled(*dot->GetModule()) &&
+      (MatchDecodeChain(operands[0]).has_value() ||
+       MatchDecodeChain(operands[1]).has_value())) {
+    multiply_type = F32;
+  }
   for (int i = 0; i < 2; ++i) {
     DotOperandDims& our_dims = dot_dims[i];
     DotOperandDims& other_dims = dot_dims[1 - i];
-    // Convert operands to the dot resulting type.
-    operands[i] = ConvertTo(operands[i], dot->shape().element_type(), metadata);
+    operands[i] = ConvertTo(operands[i], multiply_type, metadata);
     // Ensure dimensions are in "batch, non-contracting, contracting" order.
     operands[i] = PermuteDotOperandDimensions(operands[i], &our_dims, metadata);
 
@@ -721,6 +1005,12 @@ bool DotStrengthReduction::InstructionMatchesPattern(
     }
     return true;
   }();
+  // Few activation rows against a decode (see SmallRowsDecodeSide): split per
+  // row in ExpandInstruction.
+  if (SmallRowsDecodeSide(Cast<HloDotInstruction>(instruction), device_)
+          .has_value()) {
+    return true;
+  }
   if (!lhs_is_vector && !rhs_is_vector && !is_favourable_s32_dot) {
     return false;
   }
@@ -728,6 +1018,22 @@ bool DotStrengthReduction::InstructionMatchesPattern(
   // GemmFusion.
   if (lhs_is_vector && rhs_is_vector) {
     return true;
+  }
+
+  // A vector x matrix dot over a decode of packed weights: multiply + reduce
+  // fuses the decode at any size. With a device, only if estimated faster;
+  // without one, always.
+  if (instruction->GetModule() != nullptr &&
+      DecodeDotsEnabled(*instruction->GetModule())) {
+    const HloInstruction* matrix = lhs_is_vector ? rhs : lhs;
+    std::optional<DecodeChain> chain = MatchDecodeChain(matrix);
+    if (chain.has_value() &&
+        (!device_.has_value() ||
+         FusingDecodeIsFaster(
+             *chain, ShapeUtil::ElementsIn(matrix->shape()), /*rows=*/1,
+             ActivationBytes(lhs_is_vector ? lhs : rhs), *device_))) {
+      return true;
+    }
   }
 
   absl::StatusOr<bool> is_too_small =

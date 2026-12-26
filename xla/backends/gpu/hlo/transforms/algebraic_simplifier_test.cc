@@ -21,10 +21,13 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 
+#include "absl/log/check.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
@@ -35,6 +38,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tests/literal_test_util.h"
+#include "xla/xla.pb.h"
 
 namespace xla::gpu {
 namespace {
@@ -423,6 +427,58 @@ TEST_F(GpuAlgebraicSimplifierTest,
   ASSERT_OK_AND_ASSIGN(Literal actual, HloEvaluator().Evaluate(
                                            *m_after, {&idx_lit, &weights_lit}));
   EXPECT_TRUE(LiteralTestUtil::Equal(expected, actual));
+}
+
+// Fork (decode dots): a matrix x vector product over decoded weights whose
+// result is split stays one reduction.
+TEST_F(GpuAlgebraicSimplifierTest, SplitResultOfDecodeReductionIsNotSunk) {
+  // $0: the matrix, either decoded from packed weights or a plain parameter.
+  constexpr absl::string_view kTemplate = R"(
+    HloModule test
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    ENTRY main {
+      x = f32[3072] parameter(0)
+      q = s8[9216,3072] parameter(1)
+      s = bf16[9216] parameter(2)
+      xb = f32[9216,3072] broadcast(x), dimensions={1}
+      qf = bf16[9216,3072] convert(q)
+      sb = bf16[9216,3072] broadcast(s), dimensions={0}
+      w = bf16[9216,3072] multiply(qf, sb)
+      wf = f32[9216,3072] convert($0)
+      m = f32[9216,3072] multiply(xb, wf)
+      c0 = f32[] constant(0)
+      r = f32[9216] reduce(m, c0), dimensions={1}, to_apply=add
+      part0 = f32[3072] slice(r), slice={[0:3072]}
+      part1 = f32[3072] slice(r), slice={[3072:6144]}
+      part2 = f32[3072] slice(r), slice={[6144:9216]}
+      ROOT t = (f32[3072], f32[3072], f32[3072]) tuple(part0, part1, part2)
+    }
+  )";
+  auto reductions = [&](absl::string_view matrix, bool flag) -> int {
+    auto m =
+        ParseAndReturnVerifiedModule(absl::Substitute(kTemplate, matrix));
+    CHECK_OK(m.status());
+    DebugOptions debug = (*m)->config().debug_options();
+    debug.set_xla_gpu_experimental_strength_reduce_decode_dots(flag);
+    (*m)->mutable_config().set_debug_options(debug);
+    CHECK_OK(GpuAlgebraicSimplifier(AlgebraicSimplifierOptions(), Ampere())
+                 .Run(m->get())
+                 .status());
+    int count = 0;
+    for (const HloInstruction* i : (*m)->entry_computation()->instructions()) {
+      count += i->opcode() == HloOpcode::kReduce;
+    }
+    return count;
+  };
+  // Decoded matrix: one reduction with the flag, three (as today) without.
+  EXPECT_EQ(reductions("w", true), 1);
+  EXPECT_EQ(reductions("w", false), 3);
+  // A matrix that is only converted is not a decode: unchanged by the flag.
+  EXPECT_EQ(reductions("qf", true), 3);
 }
 
 TEST_F(GpuAlgebraicSimplifierTest, SinkReduceThroughSlice) {

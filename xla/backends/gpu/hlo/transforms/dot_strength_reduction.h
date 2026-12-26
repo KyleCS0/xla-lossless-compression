@@ -16,6 +16,8 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_DOT_STRENGTH_REDUCTION_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_DOT_STRENGTH_REDUCTION_H_
 
+#include <optional>
+
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -39,6 +41,13 @@ class DotStrengthReduction : public OpExpanderPass {
                                 bool enable_one_hot_dot_to_gather = true)
       : compute_capability_(compute_capability),
         enable_one_hot_dot_to_gather_(enable_one_hot_dot_to_gather) {}
+  // With a device description, dots over a byte-reducing decode (fork flag
+  // xla_gpu_experimental_strength_reduce_decode_dots) are rewritten only when
+  // a time estimate says that fusing the decode is faster.
+  explicit DotStrengthReduction(const se::DeviceDescription& device)
+      : compute_capability_(device.gpu_compute_capability()),
+        enable_one_hot_dot_to_gather_(true),
+        device_(device) {}
   absl::string_view name() const override { return "dot-strength-reduction"; }
 
  private:
@@ -48,6 +57,7 @@ class DotStrengthReduction : public OpExpanderPass {
 
   se::GpuComputeCapability compute_capability_;
   bool enable_one_hot_dot_to_gather_;
+  std::optional<se::DeviceDescription> device_;
 };
 
 }  // namespace gpu

@@ -408,6 +408,14 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_collective_peer_op_rewrites(false);
 
   opts.set_xla_gpu_experimental_enable_subchannel_dequantisation_fusion(false);
+  // Fork-only: JAX runs its own (older) XLA flag parser on XLA_FLAGS and
+  // aborts on this fork flag, so under JAX the default is taken from the
+  // environment variable XLA_FORK_DECODE_DOTS=1 instead.
+  {
+    const char* env = std::getenv("XLA_FORK_DECODE_DOTS");
+    opts.set_xla_gpu_experimental_strength_reduce_decode_dots(
+        env != nullptr && env[0] == '1');
+  }
   opts.set_xla_partitioning_algorithm(
       DebugOptions::PARTITIONING_ALGORITHM_NOOP);
 
@@ -2869,6 +2877,13 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         debug_options->xla_gpu_exhaustive_tiling_search(),
         "[Stable] Search for Triton GEMM tilings exhaustively during "
         "autotuning. This increases the compile time."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_experimental_strength_reduce_decode_dots",
+        bool_setter_for(
+            &DebugOptions::set_xla_gpu_experimental_strength_reduce_decode_dots),
+        debug_options->xla_gpu_experimental_strength_reduce_decode_dots(),
+        "Rewrite vector x matrix dots whose matrix operand is a byte-reducing "
+        "elementwise decode chain into multiply + reduce, at any size."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_enable_subchannel_dequantisation_fusion",
         bool_setter_for(

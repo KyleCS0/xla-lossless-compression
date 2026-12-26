@@ -25,6 +25,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/config_aware_cse.h"
 #include "xla/backends/gpu/hlo/transforms/conv_canonicalizer.h"
+#include "xla/backends/gpu/hlo/transforms/decode_dots.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/conv_fusion_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/hoist_fusion_boundary_bitcasts.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.h"
@@ -93,6 +94,8 @@ HloPassPipeline FusionPipeline(
       gpu_device_info.gpu_compute_capability().IsCuda()) {
     fusion.AddPass<RaggedDotFusionRewriter>();
   }
+
+  fusion.AddPass<DecodeReductionFusion>();
 
   GpuHloCostAnalysis::Options cost_analysis_options{
       shape_size_bytes_function,

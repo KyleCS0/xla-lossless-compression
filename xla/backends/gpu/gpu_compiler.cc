@@ -1008,7 +1008,7 @@ absl::Status RunOptimizationPasses(
         ScatterExpander::kEliminateSimpleScatters);
     pipeline.AddPass<ScatterSliceSimplifier>();
     pipeline.AddPass<DotStrengthReduction>(
-        gpu_target_config.device_description.gpu_compute_capability());
+        gpu_target_config.device_description);
 
     // It's important to run AlgebraicSimplifier after
     // DegenerateDimensionRewriter before ReshapeMover.

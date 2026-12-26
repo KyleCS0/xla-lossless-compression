@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/conv_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/one_hot_gather_utils.h"
 #include "xla/comparison_util.h"
+#include "xla/backends/gpu/hlo/transforms/decode_dots.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instruction_utils.h"
@@ -639,6 +640,13 @@ absl::StatusOr<bool> GpuAlgebraicSimplifierVisitor::TryToSinkReduceThroughSlice(
   };
   if (!collect_and_validate_leaves(collect_and_validate_leaves, reduce) ||
       live_leaf_count == 0) {
+    return false;
+  }
+  // Several slices of one matrix x vector product over decoded weights (q/k/v
+  // or gate/up stored as one matrix): one reduction per slice costs more than
+  // the fusion with the consumers saves.
+  if (live_leaf_count > 1 && DecodeDotsEnabled(*reduce->GetModule()) &&
+      IsReductionOverDecodedMatrix(reduce)) {
     return false;
   }
 

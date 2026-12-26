@@ -150,6 +150,7 @@ cc_library(
         "//xla/backends/gpu/hlo/analysis/cost_model:gpu_indexing_performance_model",
         "//xla/backends/gpu/hlo/transforms:config_aware_cse",
         "//xla/backends/gpu/hlo/transforms:conv_canonicalizer",
+        "//xla/backends/gpu/hlo/transforms:decode_dots",
         "//xla/backends/gpu/hlo/transforms:ragged_dot_fusion_rewriter",
         "//xla/backends/gpu/hlo/transforms:sort_iota_fusion",
         "//xla/backends/gpu/hlo/transforms:variadic_op_splitter",
