@@ -75,6 +75,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
+#include "xla/lossless_layout.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/pjrt/abstract_tracked_device_buffer.h"
@@ -908,6 +909,23 @@ absl::Status CommonPjRtClient::Linearize(
         /*set_padding_to_nan=*/false, dynamic_sizes,
         *tiled_linearizer_options_));
     raw_client()->RecordLinearizeBytes(/*is_h2d=*/true, dest.size());
+    return absl::OkStatus();
+  }
+
+  if (lossless::HasLosslessLayout(device_shape)) {
+    const int64_t size = ShapeUtil::ByteSizeOf(device_shape);
+    TF_RET_CHECK(dest.size() >= size);
+    std::vector<uint16_t> elements(ShapeUtil::ElementsIn(device_shape));
+    Shape plain = device_shape;
+    plain.mutable_layout()->clear_tiles();
+    ABSL_RETURN_IF_ERROR(
+        Linearize(absl::MakeSpan(reinterpret_cast<uint8_t*>(elements.data()),
+                                 elements.size() * sizeof(uint16_t)),
+                  data, byte_strides, plain, dynamic_sizes, memory_space));
+    if (!lossless::Compress(elements, dest.first(size))) {
+      return InvalidArgument("Array does not fit the lossless layout: %s",
+                             device_shape.ToString(/*print_layout=*/true));
+    }
     return absl::OkStatus();
   }
 
@@ -1779,6 +1797,18 @@ absl::Status CommonPjRtClient::Delinearize(absl::Span<const uint8_t> input_data,
     return absl::OkStatus();
   }
 
+  if (lossless::HasLosslessLayout(shape)) {
+    std::vector<uint16_t> elements(ShapeUtil::ElementsIn(shape));
+    lossless::Decompress(input_data.first(ShapeUtil::ByteSizeOf(shape)),
+                         absl::MakeSpan(elements));
+    Shape plain = shape;
+    plain.mutable_layout()->clear_tiles();
+    return Delinearize(
+        absl::MakeConstSpan(reinterpret_cast<const uint8_t*>(elements.data()),
+                            elements.size() * sizeof(uint16_t)),
+        plain, literal, memory_space);
+  }
+
   xla::Layout literal_layout;
   bool need_transpose = false;
   if (shape.IsArray()) {
@@ -2427,6 +2457,11 @@ CommonPjRtClient::CreateViewOfDeviceBuffer(
       Shape device_shape,
       MakeDefaultShapeForMemorySpace(
           memory_space, shape, shape.has_layout() ? &shape.layout() : nullptr));
+  if (!lossless::SameStorage(shape, device_shape)) {
+    return InvalidArgument("Memory of kind %s cannot hold arrays stored as %s.",
+                           memory_space->kind(),
+                           shape.ToString(/*print_layout=*/true));
+  }
   ABSL_ASSIGN_OR_RETURN(int64_t on_device_bytes_count,
                         GetOnDeviceBytesCount(memory_space, device_shape));
   absl::AnyInvocable<void() &&> delete_callback = nullptr;
@@ -2935,6 +2970,14 @@ absl::Status CommonPjRtClient::PrepareArguments(
         return InvalidArgument(
             "Buffer passed to Execute() as argument %d to replica %d has "
             "unexpected shape: %s (expected %s).",
+            i, replica, on_device_shape.ToString(/*print_layout=*/true),
+            expected_shape.ToString(/*print_layout=*/true));
+      }
+
+      if (!lossless::SameStorage(expected_shape, on_device_shape)) {
+        return InvalidArgument(
+            "Buffer passed to Execute() as argument %d to replica %d is stored "
+            "as %s, but the program was compiled for %s.",
             i, replica, on_device_shape.ToString(/*print_layout=*/true),
             expected_shape.ToString(/*print_layout=*/true));
       }

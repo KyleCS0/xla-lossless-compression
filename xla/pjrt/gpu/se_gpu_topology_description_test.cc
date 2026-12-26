@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
+#include "xla/lossless_layout.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
@@ -293,6 +294,27 @@ TEST(StreamExecutorGpuTopologyDescriptionTest,
                   topology_desc.GetDefaultMemorySpaceKindId(), shape,
                   &invalid_bits_layout),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(StreamExecutorGpuTopologyDescriptionTest,
+     OnlyDeviceMemoryKeepsTheLosslessLayout) {
+  StreamExecutorGpuTopologyDescription topology_desc(
+      xla::CudaId(), xla::CudaName(),
+      std::make_shared<xla::GpuTopology>(
+          /*platform_version=*/"12.3", /*num_partitions=*/1,
+          /*num_hosts_per_partition=*/1, /*num_devices_per_host=*/1));
+  const Shape shape = ShapeUtil::MakeShape(BF16, {8, 8});
+  const Layout layout = lossless::MakeLosslessLayout({0, 1});
+  ASSERT_OK_AND_ASSIGN(
+      Shape device_shape,
+      topology_desc.MakeCanonicalShapeForMemorySpace(
+          topology_desc.GetDefaultMemorySpaceKindId(), shape, &layout));
+  EXPECT_EQ(device_shape.layout(), layout);
+  ASSERT_OK_AND_ASSIGN(
+      Shape pinned_shape,
+      topology_desc.MakeCanonicalShapeForMemorySpace(
+          PinnedHostMemorySpace::kKindId, shape, &layout));
+  EXPECT_FALSE(lossless::HasLosslessLayout(pinned_shape));
 }
 
 TEST(StreamExecutorGpuTopologyDescriptionTest, SwapMemorySpaceProperties) {

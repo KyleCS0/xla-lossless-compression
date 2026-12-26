@@ -32,6 +32,7 @@ limitations under the License.
 #include "tsl/platform/fingerprint.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
+#include "xla/lossless_layout.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
@@ -299,7 +300,14 @@ StreamExecutorGpuTopologyDescription::MakeCanonicalShapeForMemorySpace(
         GetDefaultLayout(shape.element_type(), shape.dimensions()));
   }
 
+  const bool is_lossless = lossless::HasLosslessLayout(shape);
   shape = ShapeUtil::DeviceShapeToHostShape(shape);
+  // Host memory holds plain elements, device memory what was asked for.
+  if (is_lossless && memory_space_kind_id ==
+                         static_cast<int>(tsl::Fingerprint32("device"))) {
+    *shape.mutable_layout() =
+        lossless::MakeLosslessLayout(shape.layout().minor_to_major());
+  }
   if (primitive_util::IsSubByteNonPredType(shape.element_type())) {
     shape.mutable_layout()->set_element_size_in_bits(
         primitive_util::BitWidth(shape.element_type()));
