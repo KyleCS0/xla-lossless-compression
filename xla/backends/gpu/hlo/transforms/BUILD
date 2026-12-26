@@ -3406,6 +3406,27 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "decode_cost",
+    srcs = ["decode_cost.cc"],
+    hdrs = ["decode_cost.h"],
+    deps = [
+        "//xla/stream_executor:device_description",
+        "@com_google_absl//absl/log",
+    ],
+)
+
+xla_cc_test(
+    name = "decode_cost_test",
+    srcs = ["decode_cost_test.cc"],
+    deps = [
+        ":decode_cost",
+        "//xla/stream_executor:device_description",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "sort_iota_fusion",
     srcs = ["sort_iota_fusion.cc"],
     hdrs = ["sort_iota_fusion.h"],
