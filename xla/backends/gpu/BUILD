@@ -119,6 +119,7 @@ cc_library(
         "//xla/backends/gpu/hlo/transforms:dot_bf16_demotion",
         "//xla/backends/gpu/hlo/transforms:dot_operand_converter",
         "//xla/backends/gpu/hlo/transforms:dot_strength_reduction",
+        "//xla/backends/gpu/hlo/transforms:lossless_layout_expander",
         "//xla/backends/gpu/hlo/transforms:double_buffer_loop_unrolling",
         "//xla/backends/gpu/hlo/transforms:dus_accumulator_zero_init_elimination",
         "//xla/backends/gpu/hlo/transforms:dynamic_slice_annotator",

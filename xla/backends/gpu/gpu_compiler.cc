@@ -147,6 +147,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/hlo_scheduling/gpu_latency_hiding_scheduler.h"
 #include "xla/backends/gpu/hlo/transforms/layout_assignment.h"
 #include "xla/backends/gpu/hlo/transforms/layout_normalization.h"
+#include "xla/backends/gpu/hlo/transforms/lossless_layout_expander.h"
 #include "xla/backends/gpu/hlo/transforms/matmul_ptable_stats_collection.h"
 #include "xla/backends/gpu/hlo/transforms/move_copy_to_users.h"
 #include "xla/backends/gpu/hlo/transforms/pdl_launch_annotation.h"
@@ -990,6 +991,10 @@ absl::Status RunOptimizationPasses(
   // Expand the sort op to support stable sorting if required.
   pipeline.AddPass<StableSortExpander>();
 
+  // After CallInliner and before the simplifiers and DotStrengthReduction,
+  // which decides how each product reads its matrix.
+  pipeline.AddPass<LosslessLayoutExpander>();
+
   // Build simplification pipeline.  The passes in here are run to a fixed
   // point.
   [&, &pipeline =
@@ -1580,6 +1585,7 @@ absl::Status RunPostFusionPasses(
     const GpuCompiler::CompileOptions& options, const GpuTopology& gpu_topology,
     mlir::MLIRContext* mlir_context, CompilationStats* compilation_stats) {
   HloPassPipeline pipeline("post-fusion optimization", compilation_stats);
+  pipeline.AddPass<LosslessStorageLowering>();
   pipeline.AddPass<RenameFusions>();
   pipeline.AddPass<DusAccumulatorZeroInitElimination>();
   pipeline.AddPass<HloDCE>();
