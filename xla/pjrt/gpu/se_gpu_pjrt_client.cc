@@ -2282,9 +2282,10 @@ absl::StatusOr<PjRtDevicesAndTopology> BuildDistributedDevices(
         attributes["numa_node"] =
             static_cast<int64_t>(device_proto.numa_node());
       }
-      if (device_proto.has_dma_buf_supported()) {
-        attributes["dma_buf_supported"] = device_proto.dma_buf_supported();
-      }
+      // Fork-only compatibility: the jaxlib 2026-11-27 PJRT C API client
+      // aborts on bool device attributes ("unsupported type 4"), so this
+      // plugin does not export dma_buf_supported. Not a compiler change.
+      (void)device_proto.has_dma_buf_supported();
       device->SetAttributes(std::move(attributes));
       devices.push_back(std::move(device));
     }
