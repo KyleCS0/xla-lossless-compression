@@ -189,6 +189,7 @@ limitations under the License.
 #include "xla/hlo/transforms/while_loop_invariant_code_motion.h"
 #include "xla/hlo/transforms/while_loop_trip_count_annotator.h"
 #include "xla/literal_pool.h"
+#include "xla/lossless_layout.h"
 #include "xla/map_util.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/call_graph.h"
@@ -1125,6 +1126,13 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
 absl::Status CpuCompiler::RunHloPasses(HloModule* module, bool is_aot_compile,
                                        llvm::TargetMachine* target_machine,
                                        const CompileOptions& compile_options) {
+  const ComputationLayout& entry_layout = module->entry_computation_layout();
+  if (lossless::ContainsLosslessLayout(entry_layout.result_shape()) ||
+      absl::c_any_of(entry_layout.parameter_layouts(), [](const auto& layout) {
+        return lossless::ContainsLosslessLayout(layout.shape());
+      })) {
+    return Unimplemented("The lossless layout is not implemented on CPUs.");
+  }
   TargetMachineFeatures target_machine_features(target_machine);
 
   const bool has_uploader =

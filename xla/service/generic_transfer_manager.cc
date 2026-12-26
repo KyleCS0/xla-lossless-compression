@@ -31,6 +31,7 @@ limitations under the License.
 #include "tsl/platform/logging.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
+#include "xla/lossless_layout.h"
 #include "xla/primitive_util.h"
 #include "xla/service/shaped_buffer.h"
 #include "xla/service/transfer_manager.h"
@@ -45,6 +46,17 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla {
+namespace {
+
+// Transfers here copy bytes between literals and buffers.
+absl::Status CheckHoldsPlainElements(const Shape& shape) {
+  if (!lossless::ContainsLosslessLayout(shape)) return absl::OkStatus();
+  return Unimplemented(
+      "Transfers of arrays in the lossless layout need a PJRT client: %s",
+      shape.ToString(/*print_layout=*/true));
+}
+
+}  // namespace
 
 GenericTransferManager::GenericTransferManager(se::Platform::Id platform_id,
                                                size_t pointer_size)
@@ -85,6 +97,8 @@ void GenericTransferManager::TransferLiteralFromDevice(
   absl::Status status = [&]() -> absl::Status {
     TF_RET_CHECK(stream->parent()->device_ordinal() ==
                  device_buffer.physical_device_ordinal());
+    ABSL_RETURN_IF_ERROR(
+        CheckHoldsPlainElements(device_buffer.on_device_shape()));
 
     ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachSubshapeWithStatus(
         device_buffer.on_device_shape(),
@@ -157,6 +171,7 @@ absl::Status GenericTransferManager::TransferLiteralToDeviceAsync(
       ShapeUtil::Compatible(literal.shape(), device_buffer.on_device_shape()));
   TF_RET_CHECK(stream->parent()->device_ordinal() ==
                device_buffer.physical_device_ordinal());
+  ABSL_RETURN_IF_ERROR(CheckHoldsPlainElements(device_buffer.on_device_shape()));
 
   ABSL_RETURN_IF_ERROR(WriteTupleIndexTablesAsync(stream, device_buffer));
 

@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/index_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
+#include "xla/lossless_layout.h"
 #include "xla/overflow_util.h"
 #include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
@@ -1031,6 +1032,9 @@ Shape ShapeUtil::PrependMajorDimension(int64_t bound, Shape shape) {
       ExtentProduct</*kBoundedDynamicOk=*/false>(shape);
   CHECK(!count_overflow);
 
+  if (lossless::HasLosslessLayout(shape)) {
+    return lossless::ByteSize(element_count);
+  }
   if (shape.has_layout() && shape.layout().element_size_in_bits() != 0) {
     int64_t element_size_in_bits = shape.layout().element_size_in_bits();
     auto [num_bits, overflow] =
@@ -2518,7 +2522,8 @@ ShapeUtil::ByteStrides(const Shape& shape) {
 
 /*static*/ int64_t ShapeUtil::ArraySize(const Shape& shape) {
   CHECK(shape.IsArray());
-  if (shape.layout().tiles().empty()) {
+  if (shape.layout().tiles().empty() ||
+      lossless::HasLosslessLayout(shape)) {
     return ByteSizeOfElements(shape);
   }
   if (shape.is_unbounded_dynamic()) {
@@ -2575,6 +2580,9 @@ ShapeUtil::ByteStrides(const Shape& shape) {
 
 /*static*/ int64_t ShapeUtil::ArrayDataSize(const Shape& shape) {
   CHECK(shape.IsArray());
+  if (lossless::HasLosslessLayout(shape)) {
+    return ByteSizeOfElements(shape);
+  }
   absl::InlinedVector<int64_t, 4> indices;
   for (int64_t dim : shape.dimensions()) {
     indices.push_back(dim - 1);

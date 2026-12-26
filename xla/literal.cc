@@ -51,6 +51,7 @@ limitations under the License.
 #include "xla/index_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
+#include "xla/lossless_layout.h"
 #include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
 #include "xla/printer.h"
@@ -272,6 +273,10 @@ void Literal::SetShape(const Shape& shape) {
         if (subshape->IsArray() &&
             LayoutUtil::HasCustomElementSizeInBits(*subshape)) {
           subshape->mutable_layout()->set_element_size_in_bits(0);
+        }
+        // Literals hold plain elements, as for sub-byte types above.
+        if (lossless::HasLosslessLayout(*subshape)) {
+          subshape->mutable_layout()->clear_tiles();
         }
       });
 

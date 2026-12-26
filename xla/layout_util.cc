@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/layout.h"
+#include "xla/lossless_layout.h"
 #include "xla/permutation_util.h"
 #include "xla/printer.h"
 #include "xla/shape.h"
@@ -275,6 +276,13 @@ Layout CreateDefaultLayoutForRank(int64_t num_dims) {
     return InvalidArgument(
         "layout has a physical_shape, but is not a sparse array: %s",
         shape.ToString());
+  }
+  if (lossless::IsLosslessLayout(layout) &&
+      !lossless::SupportsLosslessLayout(shape)) {
+    return InvalidArgument(
+        "the lossless layout needs a static BF16 array with a multiple of %d "
+        "elements: %s",
+        lossless::kBlockElements, shape.ToString());
   }
   for (const auto& tile : layout.tiles()) {
     if (tile.dimensions().empty()) {

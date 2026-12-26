@@ -494,6 +494,7 @@ cc_library(
         "index_util.cc",
         "layout.cc",
         "layout_util.cc",
+        "lossless_layout.cc",
         "primitive_util.cc",
         "shape.cc",
         "shape_partition.cc",
@@ -503,6 +504,7 @@ cc_library(
         "index_util.h",
         "layout.h",
         "layout_util.h",
+        "lossless_layout.h",
         "primitive_util.h",
         "shape.h",
         "shape_partition.h",
@@ -605,6 +607,20 @@ xla_cc_test(
         "@com_google_absl//absl/hash:hash_testing",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+xla_cc_test(
+    name = "lossless_layout_test",
+    srcs = ["lossless_layout_test.cc"],
+    deps = [
+        ":literal",
+        ":shape_util",
+        ":xla_data_proto_cc",
+        "//xla/hlo/testlib:test",
+        "//xla/tsl/platform:test_main",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
     ],
 )
